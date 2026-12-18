@@ -26,6 +26,7 @@
 
 #include "IntegrityCheckBypass.hpp"
 #include "DisasmUtils.hpp"
+#include "JobFuncRestore.hpp"
 
 struct IntegrityCheckPattern {
     std::string pat{};
@@ -1583,48 +1584,73 @@ static void log_submit_descriptor_once(int64_t descriptor, uintptr_t first_entry
     }
 }
 
-static std::unordered_map<int64_t, uintptr_t>& get_submit_descriptor_original_func_ptrs() {
-    static std::unordered_map<int64_t, uintptr_t> original_func_ptrs{};
-    return original_func_ptrs;
+static job_func_restore::Cache& get_job_func_restore_cache() {
+    static job_func_restore::Cache cache{};
+    return cache;
 }
 
-static std::shared_mutex& get_submit_descriptor_original_func_ptrs_mutex() {
-    static std::shared_mutex original_func_ptrs_mutex{};
-    return original_func_ptrs_mutex;
-}
-
-static uintptr_t get_submit_descriptor_original_func_ptr(int64_t descriptor) {
-    if (descriptor == 0) {
-        return 0;
+// Reads the non-function-pointer fields of a job node. Returns false if the node is unreadable.
+static bool read_job_func_fields(uintptr_t node, job_func_restore::Fields& out) {
+    if (node == 0) {
+        return false;
     }
 
-    try {
-        std::shared_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        auto& original_func_ptrs = get_submit_descriptor_original_func_ptrs();
-        auto it = original_func_ptrs.find(descriptor);
-        if (it != original_func_ptrs.end()) {
-            return it->second;
-        }
-    } catch (...) {
+    __try {
+        out[0] = *reinterpret_cast<const uint64_t*>(node);
+        out[1] = *reinterpret_cast<const uint64_t*>(node + 0x10);
+        out[2] = *reinterpret_cast<const uint64_t*>(node + 0x18);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-
-    return 0;
 }
 
-static void remember_submit_descriptor_original_func_ptr(int64_t descriptor, uintptr_t func_ptr) {
-    if (descriptor == 0 || func_ptr == 0) {
+// A cached pointer is only usable if it still points to readable code that isn't another UD2 trap.
+static bool is_usable_job_func(uintptr_t func_ptr) {
+    if (func_ptr == 0) {
+        return false;
+    }
+
+    __try {
+        return *reinterpret_cast<const uint16_t*>(func_ptr) != 0x0B0F;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void remember_submit_descriptor_original_func_ptr(uintptr_t node, uintptr_t func_ptr) {
+    job_func_restore::Fields fields{};
+    if (!read_job_func_fields(node, fields)) {
         return;
     }
 
     try {
-        if (get_submit_descriptor_original_func_ptr(descriptor) == func_ptr) {
-            return; // Only incur cost of a shared mutex.
-        }
-
-        std::unique_lock lock{get_submit_descriptor_original_func_ptrs_mutex()};
-        get_submit_descriptor_original_func_ptrs()[descriptor] = func_ptr;
+        get_job_func_restore_cache().remember(node, func_ptr, fields);
     } catch (...) {
     }
+}
+
+// Returns the remembered original function pointer only when the node still has the same owner/arguments as when
+// the pointer was remembered. Node addresses are recycled by the game; restoring a stale pointer would call a
+// different job function with this job's arguments (crash in issue #1902).
+static uintptr_t find_restorable_job_func(uintptr_t node, uintptr_t trap_func_ptr) {
+    job_func_restore::Fields fields{};
+    if (!read_job_func_fields(node, fields)) {
+        return 0;
+    }
+
+    uintptr_t original_func_ptr = 0;
+    try {
+        original_func_ptr = get_job_func_restore_cache().find(node, fields);
+    } catch (...) {
+        return 0;
+    }
+
+    if (original_func_ptr == 0 || original_func_ptr == trap_func_ptr || !is_usable_job_func(original_func_ptr)) {
+        return 0;
+    }
+
+    return original_func_ptr;
 }
 
 uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t descriptor, int priority, uint32_t max_workers) {
@@ -1645,9 +1671,9 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
     if (first_entry) {
         __try {
             if (func_ptr && *reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-                const auto original_func_ptr = get_submit_descriptor_original_func_ptr(first_entry);
+                const auto original_func_ptr = find_restorable_job_func(first_entry, func_ptr);
 
-                if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
+                if (original_func_ptr != 0) {
                     *reinterpret_cast<uintptr_t*>(first_entry + 8) = original_func_ptr;
                     SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} (was 0x{:X})", descriptor, original_func_ptr, func_ptr);
                 }
@@ -1657,9 +1683,8 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
 
                 const auto retaddr = (uintptr_t)_ReturnAddress();
                 SPDLOG_INFO("[IntegrityCheckBypass]: Caught integrity check job submission! Descriptor: 0x{:X}, Func Ptr: 0x{:X}, Return Address: 0x{:X}", descriptor, func_ptr, retaddr);
-            }
-
-            if (func_ptr) {
+            } else if (func_ptr) {
+                // Never remember the trap pointer itself: the cache must keep the real function pointer.
                 remember_submit_descriptor_original_func_ptr(first_entry, func_ptr);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1690,21 +1715,24 @@ void validate_job_func(SafetyHookContext& ctx) {
     }
 
     __try {
+        const auto node = (uintptr_t)disasm_utils::get_register_value(ctx, reg);
+
         // UD2
         if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-            // if we already have a cached original, restore it to prevent crashes.
-            const auto original_func_ptr = get_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg));
+            // If we already have a cached original matching this node contents, restore it to prevent crashes.
+            // The cache is validated against the node fields because the game reuses job nodes (issue #1902).
+            const auto original_func_ptr = find_restorable_job_func(node, func_ptr);
             if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
                 ctx.rax = original_func_ptr;
-                *(uintptr_t*)(disasm_utils::get_register_value(ctx, reg) + 8) = original_func_ptr; // restore the func ptr in the descriptor as well.
-                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", disasm_utils::get_register_value(ctx, reg), original_func_ptr, func_ptr);
+                *(uintptr_t*)(node + job_func_restore::kFuncPtrOffset) = original_func_ptr; // restore the func ptr in the descriptor as well.
+                SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", node, original_func_ptr, func_ptr);
             } else {
                 ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
                 //SPDLOG_INFO("[IntegrityCheckBypass]: Caught integrity check job submission at call site, skipping! FuncPtr: 0x{:X}", func_ptr);
             }
         } else {
             // also cache the original here for later.
-            remember_submit_descriptor_original_func_ptr(disasm_utils::get_register_value(ctx, reg), func_ptr);
+            remember_submit_descriptor_original_func_ptr(node, func_ptr);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
