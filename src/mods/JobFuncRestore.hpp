@@ -31,6 +31,22 @@ inline bool fields_equal(const Fields& a, const Fields& b) {
     return true;
 }
 
+enum class LookupStatus : uint8_t {
+    Matched,      // a remembered entry has the same fields; func_ptr is filled (the caller still validates it)
+    NoEntry,      // nothing remembered for this node address
+    FieldsMismatch, // the node has history, but none of its entries has the current fields
+};
+
+// Copy of what the cache knows about a node, used by the skip debug log (issue #1902).
+struct LookupResult {
+    LookupStatus status{LookupStatus::NoEntry};
+    uintptr_t func_ptr{};
+    int matched_index{-1};
+    size_t cached_count{0};
+    std::array<Fields, 4> cached_fields{};
+    std::array<uintptr_t, 4> cached_func_ptrs{};
+};
+
 class Cache {
 public:
     static constexpr size_t kHistoryPerNode = 4;
@@ -86,6 +102,40 @@ public:
         }
 
         return 0;
+    }
+
+    // Same matching as find(), but also copies the remembered history so the caller can log why a restore was
+    // skipped (fields mismatch vs. no entry). The caller still validates the returned pointer.
+    LookupResult lookup(uintptr_t node, const Fields& fields) const {
+        LookupResult result{};
+
+        if (node == 0) {
+            return result;
+        }
+
+        std::shared_lock lock{mutex_};
+
+        const auto it = entries_.find(node);
+        if (it == entries_.end()) {
+            return result;
+        }
+
+        const auto& history = it->second;
+        result.status = LookupStatus::FieldsMismatch;
+        result.cached_count = history.count < kHistoryPerNode ? history.count : kHistoryPerNode;
+
+        for (size_t i = 0; i < result.cached_count; ++i) {
+            result.cached_fields[i] = history.records[i].fields;
+            result.cached_func_ptrs[i] = history.records[i].func_ptr;
+
+            if (fields_equal(history.records[i].fields, fields)) {
+                result.status = LookupStatus::Matched;
+                result.func_ptr = history.records[i].func_ptr;
+                result.matched_index = static_cast<int>(i);
+            }
+        }
+
+        return result;
     }
 
     void clear() {

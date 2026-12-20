@@ -1606,16 +1606,37 @@ static bool read_job_func_fields(uintptr_t node, job_func_restore::Fields& out) 
 }
 
 // A cached pointer is only usable if it still points to readable code that isn't another UD2 trap.
-static bool is_usable_job_func(uintptr_t func_ptr) {
+enum class CachedFuncState {
+    Usable,
+    Null,
+    Trap,
+    Unreadable,
+};
+
+static CachedFuncState classify_cached_job_func(uintptr_t func_ptr) {
     if (func_ptr == 0) {
-        return false;
+        return CachedFuncState::Null;
     }
 
     __try {
-        return *reinterpret_cast<const uint16_t*>(func_ptr) != 0x0B0F;
+        return *reinterpret_cast<const uint16_t*>(func_ptr) == 0x0B0F ? CachedFuncState::Trap : CachedFuncState::Usable;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return CachedFuncState::Unreadable;
     }
+}
+
+static const char* cached_func_state_text(CachedFuncState state) {
+    switch (state) {
+    case CachedFuncState::Usable:
+        return "cached function pointer is usable";
+    case CachedFuncState::Null:
+        return "matched cached function pointer is null";
+    case CachedFuncState::Trap:
+        return "matched cached function pointer is another UD2 trap";
+    case CachedFuncState::Unreadable:
+        return "matched cached function pointer is unreadable";
+    }
+    return "unknown cached function pointer state";
 }
 
 static void remember_submit_descriptor_original_func_ptr(uintptr_t node, uintptr_t func_ptr) {
@@ -1630,27 +1651,91 @@ static void remember_submit_descriptor_original_func_ptr(uintptr_t node, uintptr
     }
 }
 
+// Debug aid for issue #1902: one line for every UD2 trap whose restore was skipped, with the reason, the current node
+// fields and the remembered (cached) entries for that node. Lets a log captured around a later crash show whether the
+// skipped-restore path (fallback: noop_job) ran right before it. `label` is the descriptor value the existing
+// "Restored descriptor" line prints for this hook; `node` is the job node address whose fields were read.
+static void log_skipped_job_restore(
+    const char* site,
+    uintptr_t label,
+    uintptr_t node,
+    uintptr_t trap_func_ptr,
+    const char* reason,
+    const job_func_restore::Fields* current,
+    const job_func_restore::LookupResult* lookup) {
+    std::string cached = "no cached entries";
+
+    if (lookup != nullptr && lookup->cached_count > 0) {
+        cached.clear();
+        for (size_t i = 0; i < lookup->cached_count; ++i) {
+            if (!cached.empty()) {
+                cached += "; ";
+            }
+            cached += fmt::format(
+                "cached[{}] fields=0x{:X}/0x{:X}/0x{:X} func=0x{:X}",
+                i,
+                lookup->cached_fields[i][0],
+                lookup->cached_fields[i][1],
+                lookup->cached_fields[i][2],
+                lookup->cached_func_ptrs[i]);
+        }
+    }
+
+    if (current != nullptr) {
+        SPDLOG_INFO(
+            "[IntegrityCheckBypass]: Skipped stale restore of descriptor 0x{:X} at {} (node 0x{:X}; reason: {}; was 0x{:X}; "
+            "current fields=0x{:X}/0x{:X}/0x{:X}; {}; fallback: noop_job)",
+            label, site, node, reason, trap_func_ptr, (*current)[0], (*current)[1], (*current)[2], cached);
+    } else {
+        SPDLOG_INFO(
+            "[IntegrityCheckBypass]: Skipped stale restore of descriptor 0x{:X} at {} (node 0x{:X}; reason: {}; was 0x{:X}; "
+            "current fields unreadable; {}; fallback: noop_job)",
+            label, site, node, reason, trap_func_ptr, cached);
+    }
+}
+
 // Returns the remembered original function pointer only when the node still has the same owner/arguments as when
 // the pointer was remembered. Node addresses are recycled by the game; restoring a stale pointer would call a
 // different job function with this job's arguments (crash in issue #1902).
-static uintptr_t find_restorable_job_func(uintptr_t node, uintptr_t trap_func_ptr) {
+// Debug build (#1902): logs why a UD2 trap is not restored (see log_skipped_job_restore).
+static uintptr_t find_restorable_job_func(uintptr_t node, uintptr_t trap_func_ptr, const char* site, uintptr_t label) {
     job_func_restore::Fields fields{};
     if (!read_job_func_fields(node, fields)) {
+        log_skipped_job_restore(site, label, node, trap_func_ptr, "node fields unreadable", nullptr, nullptr);
         return 0;
     }
 
-    uintptr_t original_func_ptr = 0;
+    job_func_restore::LookupResult lookup{};
     try {
-        original_func_ptr = get_job_func_restore_cache().find(node, fields);
+        lookup = get_job_func_restore_cache().lookup(node, fields);
     } catch (...) {
+        log_skipped_job_restore(site, label, node, trap_func_ptr, "cache lookup threw", &fields, nullptr);
         return 0;
     }
 
-    if (original_func_ptr == 0 || original_func_ptr == trap_func_ptr || !is_usable_job_func(original_func_ptr)) {
+    const auto log_mismatch = [&](const char* reason) -> uintptr_t {
+        log_skipped_job_restore(site, label, node, trap_func_ptr, reason, &fields, &lookup);
         return 0;
+    };
+
+    if (lookup.status == job_func_restore::LookupStatus::NoEntry) {
+        return log_mismatch("no cached entry for this node");
     }
 
-    return original_func_ptr;
+    if (lookup.status != job_func_restore::LookupStatus::Matched) {
+        return log_mismatch("cached fields do not match the current fields");
+    }
+
+    if (lookup.func_ptr == trap_func_ptr) {
+        return log_mismatch("matched cached function pointer is the trap itself");
+    }
+
+    const auto state = classify_cached_job_func(lookup.func_ptr);
+    if (state != CachedFuncState::Usable) {
+        return log_mismatch(cached_func_state_text(state));
+    }
+
+    return lookup.func_ptr;
 }
 
 uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t descriptor, int priority, uint32_t max_workers) {
@@ -1671,7 +1756,7 @@ uintptr_t __fastcall hk_JobQueue_SubmitDescriptor(uintptr_t scheduler, int64_t d
     if (first_entry) {
         __try {
             if (func_ptr && *reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
-                const auto original_func_ptr = find_restorable_job_func(first_entry, func_ptr);
+                const auto original_func_ptr = find_restorable_job_func(first_entry, func_ptr, "JobQueue::SubmitDescriptor", static_cast<uintptr_t>(descriptor));
 
                 if (original_func_ptr != 0) {
                     *reinterpret_cast<uintptr_t*>(first_entry + 8) = original_func_ptr;
@@ -1721,14 +1806,14 @@ void validate_job_func(SafetyHookContext& ctx) {
         if (*reinterpret_cast<uint16_t*>(func_ptr) == 0x0B0F) {
             // If we already have a cached original matching this node contents, restore it to prevent crashes.
             // The cache is validated against the node fields because the game reuses job nodes (issue #1902).
-            const auto original_func_ptr = find_restorable_job_func(node, func_ptr);
-            if (original_func_ptr != 0 && original_func_ptr != func_ptr) {
+            const auto original_func_ptr = find_restorable_job_func(node, func_ptr, "job func validation", node);
+            if (original_func_ptr != 0) {
                 ctx.rax = original_func_ptr;
                 *(uintptr_t*)(node + job_func_restore::kFuncPtrOffset) = original_func_ptr; // restore the func ptr in the descriptor as well.
                 SPDLOG_INFO("[IntegrityCheckBypass]: Restored descriptor 0x{:X} func pointer to 0x{:X} in job func validation (was 0x{:X})", node, original_func_ptr, func_ptr);
             } else {
                 ctx.rax = reinterpret_cast<uintptr_t>(&noop_job);
-                //SPDLOG_INFO("[IntegrityCheckBypass]: Caught integrity check job submission at call site, skipping! FuncPtr: 0x{:X}", func_ptr);
+                // find_restorable_job_func already logged why this UD2 trap was not restored (fallback: noop_job).
             }
         } else {
             // also cache the original here for later.
