@@ -1861,7 +1861,11 @@ void IntegrityCheckBypass::immediate_patch_re9() {
     std::optional<uintptr_t> result{};
     size_t nop_size{};
 
-    if (sdk::GameIdentity::get().is_re9()) {
+    // #1902 probe: Onimusha (TDB 82, ONIMUSHA_WOTS) goes through the same RE9 path in this function and
+    // logs the same JobQueue fallback, but is_re9() is false, so the slow-path scan below never ran for it.
+    if (sdk::GameIdentity::get().is_re9() || sdk::GameIdentity::get().is_onimusha_wots()) {
+    spdlog::info("[IntegrityCheckBypass]: [1902 probe] running RE9 slow-path scan for {} (tdb {})",
+        sdk::GameIdentity::get().is_re9() ? "RE9" : "ONIMUSHA_WOTS", sdk::GameIdentity::get().tdb_ver());
     for (auto ref = utility::scan(game, function_epilogue_sig);
             ref.has_value();
             ref = utility::scan(*ref + 1, (game_end - (*ref + 1)) - 0x1000, function_epilogue_sig))
@@ -2339,16 +2343,37 @@ void IntegrityCheckBypass::re9_heartbeat_bypass() {
     static auto get_RenderFrame = renderer_t != nullptr ? renderer_t->get_method("get_RenderFrame") : nullptr;
     auto renderer = sdk::get_native_singleton("via.render.Renderer");
 
+    static int probe_skip_logs = 0;
+    if (renderer == nullptr || renderer_t == nullptr || get_RenderFrame == nullptr) {
+        if (probe_skip_logs < 3) {
+            ++probe_skip_logs;
+            spdlog::warn("[IntegrityCheckBypass]: [1902 probe] heartbeat skip: renderer={:x} renderer_t={:x} get_RenderFrame={:x} tdb={}",
+                (uintptr_t)renderer, (uintptr_t)renderer_t, (uintptr_t)get_RenderFrame, sdk::GameIdentity::get().tdb_ver());
+        }
+        return;
+    }
+
     if (renderer != nullptr && renderer_t != nullptr && get_RenderFrame != nullptr) {
         static uint32_t* heartbeat_offset_start{nullptr};
         static std::vector<uintptr_t> candidates{};
         static uint32_t last_scan_frame = 0;
         static int confirmation_count = 0;
+        static int probe_fc_logs = 0;
+        static int probe_scan_count = 0;
         static constexpr int CONFIRMATIONS_NEEDED = 3;
         static constexpr int32_t MAX_DISTANCE = 1000;
         static constexpr size_t HEARTBEAT_COUNT = 6;
 
-        const auto frame_count = get_RenderFrame->call<uint32_t>(); // static func
+        // #1902 probe: log both call shapes. Everything else in the codebase calls managed methods with
+        // (thread_context, this, ...); this call used to pass no arguments at all.
+        const auto frame_count_raw = get_RenderFrame->call<uint32_t>();
+        const auto frame_count_ctx = get_RenderFrame->call<uint32_t>(sdk::get_thread_context(), renderer);
+        if (probe_fc_logs < 6) {
+            ++probe_fc_logs;
+            spdlog::info("[IntegrityCheckBypass]: [1902 probe] heartbeat state: renderer={:x} frame_count(raw)={} frame_count(ctx,this)={} tdb={}",
+                (uintptr_t)renderer, frame_count_raw, frame_count_ctx, sdk::GameIdentity::get().tdb_ver());
+        }
+        const auto frame_count = frame_count_ctx != 0 ? frame_count_ctx : frame_count_raw;
         const auto renderer_addr = (uintptr_t)renderer;
 
         if (heartbeat_offset_start != nullptr) {
@@ -2404,6 +2429,15 @@ void IntegrityCheckBypass::re9_heartbeat_bypass() {
                         this_frame.push_back(renderer_addr + i);
                     }
                 } catch (...) {}
+            }
+
+            ++probe_scan_count;
+            if (probe_scan_count <= 5 || probe_scan_count % 1000 == 0) {
+                spdlog::info("[IntegrityCheckBypass]: [1902 probe] heartbeat scan #{}: frame_count={} candidates_this_frame={} candidates_total={} confirmations={} renderer={:x}",
+                    probe_scan_count, frame_count, this_frame.size(), candidates.size(), confirmation_count, renderer_addr);
+                for (size_t k = 0; k < this_frame.size() && k < 6; ++k) {
+                    spdlog::info("[IntegrityCheckBypass]: [1902 probe]   candidate[{}] = renderer+0x{:X}", k, this_frame[k] - renderer_addr);
+                }
             }
 
             if (candidates.empty()) {
