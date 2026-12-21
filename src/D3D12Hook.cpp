@@ -410,8 +410,14 @@ bool D3D12Hook::hook() {
 
     s_command_queue_offset = 0;
 
+    // #1902 probe: Wine/GPTK (D3DMetal) did not expose the queue within the original 512-qword ranges.
+    // Widen the existing scans first (fully compatible: if the pointer is found, normal hooking proceeds).
+    constexpr size_t probe_direct_scan_bytes = 0x4000; // was 512 * sizeof(void*) == 0x1000
+    constexpr size_t probe_inner_scan_bytes = 0x4000;  // was 0x1000
+    constexpr size_t probe_outer_scan_bytes = 0x2000;  // was 0x1000
+
     // Find the command queue offset in the swapchain
-    for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
+    for (auto i = 0; i < probe_direct_scan_bytes; i += sizeof(void*)) {
         const auto base = (uintptr_t)swap_chain1 + i;
 
         // reached the end
@@ -424,6 +430,9 @@ bool D3D12Hook::hook() {
         if (data == command_queue) {
             s_command_queue_offset = i;
             spdlog::info("Found command queue offset: {:x}", i);
+            if (i >= 512 * sizeof(void*)) {
+                spdlog::info("[1902 probe] command queue was beyond the old direct scan range (offset 0x{:X})", i);
+            }
             break;
         }
     }
@@ -435,7 +444,7 @@ bool D3D12Hook::hook() {
     if (s_command_queue_offset == 0) {
         bool should_break = false;
 
-        for (auto base = 0; base < 512 * sizeof(void*); base += sizeof(void*)) {
+        for (auto base = 0; base < probe_outer_scan_bytes; base += sizeof(void*)) {
             const auto pre_scan_base = (uintptr_t)swap_chain1 + base;
 
             // reached the end
@@ -449,7 +458,7 @@ bool D3D12Hook::hook() {
                 continue;
             }
 
-            for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
+            for (auto i = 0; i < probe_inner_scan_bytes; i += sizeof(void*)) {
                 const auto pre_data = scan_base + i;
 
                 if (IsBadReadPtr((void*)pre_data, sizeof(void*))) {
@@ -477,6 +486,9 @@ bool D3D12Hook::hook() {
 
                     spdlog::info("Proton potentially detected");
                     spdlog::info("Found command queue offset: {:x}", i);
+                    if (base >= 512 * sizeof(void*) || i >= 512 * sizeof(void*)) {
+                        spdlog::info("[1902 probe] command queue found by extended scan (outer+0x{:X}, inner+0x{:X})", base, i);
+                    }
                     break;
                 }
             }
@@ -489,6 +501,46 @@ bool D3D12Hook::hook() {
 
     if (s_command_queue_offset == 0) {
         spdlog::error("Failed to find command queue offset");
+
+        // #1902 probe: diagnostic only. Look one level deeper and with wider inner ranges to learn
+        // where D3DMetal's swapchain keeps the queue pointer (does not change hooking yet).
+        struct ProbeObj { uintptr_t ptr; size_t outer_off; size_t inner_off; };
+        std::vector<ProbeObj> l2_objs;
+        size_t top_readable = 0;
+        for (size_t base = 0; base < probe_outer_scan_bytes && l2_objs.size() < 48; base += sizeof(void*)) {
+            const auto pre_scan_base = (uintptr_t)swap_chain1 + base;
+            if (IsBadReadPtr((void*)pre_scan_base, sizeof(void*))) break;
+            const auto p1 = *(uintptr_t*)pre_scan_base;
+            if (p1 == 0 || (p1 & 7) != 0 || IsBadReadPtr((void*)p1, sizeof(void*))) continue;
+            ++top_readable;
+            for (size_t i = 0; i < probe_inner_scan_bytes; i += sizeof(void*)) {
+                const auto at1 = p1 + i;
+                if (IsBadReadPtr((void*)at1, sizeof(void*))) break;
+                const auto p2 = *(uintptr_t*)at1;
+                if (p2 == 0 || (p2 & 7) != 0 || IsBadReadPtr((void*)p2, sizeof(void*))) continue;
+                const bool seen = std::any_of(l2_objs.begin(), l2_objs.end(), [&](const ProbeObj& o) { return o.ptr == p2; });
+                if (!seen) {
+                    l2_objs.push_back(ProbeObj{p2, base, i});
+                    if (l2_objs.size() >= 48) break;
+                }
+            }
+        }
+        bool found_deeper = false;
+        for (const auto& obj : l2_objs) {
+            for (size_t i = 0; i < probe_inner_scan_bytes; i += sizeof(void*)) {
+                const auto at2 = obj.ptr + i;
+                if (IsBadReadPtr((void*)at2, sizeof(void*))) break;
+                if (*(ID3D12CommandQueue**)at2 == command_queue) {
+                    spdlog::info("[1902 probe] command_queue found at depth 3: swapchain+0x{:X} -> +0x{:X} -> +0x{:X}",
+                        obj.outer_off, obj.inner_off, i);
+                    found_deeper = true;
+                    break;
+                }
+            }
+            if (found_deeper) break;
+        }
+        spdlog::info("[1902 probe] d3d12 scan summary: swap_chain1={:x} command_queue={:x} top_readable={} l2_objects={} found_at_depth3={}",
+            (uintptr_t)swap_chain1, (uintptr_t)command_queue, top_readable, l2_objs.size(), found_deeper);
         return false;
     }
 

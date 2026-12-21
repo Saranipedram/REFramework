@@ -1663,6 +1663,13 @@ static void log_skipped_job_restore(
     const char* reason,
     const job_func_restore::Fields* current,
     const job_func_restore::LookupResult* lookup) {
+    // #1902 probe: throttle the debug log (the previous build wrote 121,543 lines / 41 MB in 9 min).
+    static std::atomic<uint64_t> probe_skip_log_count{0};
+    const auto skip_log_index = probe_skip_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (skip_log_index >= 10 && (skip_log_index % 5000) != 0) {
+        return;
+    }
+
     std::string cached = "no cached entries";
 
     if (lookup != nullptr && lookup->cached_count > 0) {
@@ -1885,9 +1892,29 @@ void IntegrityCheckBypass::immediate_patch_re9() {
             return true;
         });
 
+        // #1902 probe: Onimusha's two epilogue-sig candidates were dropped only by pop_count > 2.
+        // Dump their bytes and run the normal discriminator check in dry-run mode (no patch) so one
+        // run tells us whether either is the real obfuscated slow-path block.
+        const bool probe_high_pop = pop_count > 2 && sdk::GameIdentity::get().is_onimusha_wots();
+
         if (pop_count > 2) {
             spdlog::info("Skipping candidate at 0x{:X} due to high pop count: {}", *ref, pop_count);
-            continue;
+            if (probe_high_pop) {
+                for (size_t line = 0; line < 3; ++line) {
+                    const auto start = *ref + line * 0x80;
+                    std::string hex;
+                    hex.reserve(0x80 * 3);
+                    for (size_t b = 0; b < 0x80; ++b) {
+                        if (b != 0) {
+                            hex += ' ';
+                        }
+                        hex += fmt::format("{:02X}", *reinterpret_cast<const uint8_t*>(start + b));
+                    }
+                    spdlog::info("[1902 probe] candidate bytes at 0x{:X}: {}", start, hex);
+                }
+            } else {
+                continue;
+            }
         }
 
         spdlog::info("Checking candidate at 0x{:X}, pop_count: {}", *ref, pop_count);
@@ -1951,9 +1978,18 @@ void IntegrityCheckBypass::immediate_patch_re9() {
         });
 
         if (cond_addr.has_value() && has_dispatch_table) {
+            if (probe_high_pop) {
+                spdlog::info("[1902 probe] high-pop candidate at 0x{:X} (pop_count {}) WOULD match slow-path discriminator at 0x{:X} ({} bytes); not patching in probe",
+                    *ref, pop_count, *cond_addr, cond_nop_size);
+                continue;
+            }
             result = cond_addr;
             nop_size = cond_nop_size;
             break;
+        }
+        if (probe_high_pop) {
+            spdlog::info("[1902 probe] high-pop candidate at 0x{:X} (pop_count {}) did not match the slow-path discriminator (cond={} dispatch_table={})",
+                *ref, pop_count, cond_addr.has_value(), has_dispatch_table);
         }
     }
     }
